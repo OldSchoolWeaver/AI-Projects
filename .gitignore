@@ -1,0 +1,6 @@
+#folders
+generated/
+bkup/
+
+#
+.env
