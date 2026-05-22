@@ -1,413 +1,453 @@
-```python
+### FILE: output/kafka_ingestion.py
 import json
 import logging
-import time
-from typing import List, Dict, Any, Optional
-from datetime import datetime, timezone
-from collections import defaultdict
+from typing import List, Dict, Optional
+from datetime import datetime
 import hashlib
-import traceback
-
-from confluent_kafka import Consumer, Producer, KafkaError, KafkaException
-from confluent_kafka.admin import AdminClient, NewTopic
-import snowflake.connector
-from snowflake.connector.errors import ProgrammingError
-from jsonschema import validate, ValidationError, Draft7Validator
-from jsonschema.exceptions import SchemaError
 
 
-class DataHandler:
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class KafkaIngestion:
     """
-    Production-grade DataHandler for Apache Airflow DAG to process DSAR events.
-    Handles Kafka ingestion, JSON parsing/validation, and acknowledgement/monitoring.
+    Handles ingestion of DSAR events from Kafka topics and persistence to Snowflake staging table.
     """
-
-    def __init__(self, config: Dict[str, Any]) -> None:
+    
+    def __init__(self, config: dict):
         """
-        Initialize DataHandler with configuration settings.
+        Initializes the Kafka consumer with configuration settings.
         
         Args:
-            config: Dictionary containing Kafka, Snowflake, and logging configuration
+            config: Configuration dictionary for Kafka settings containing:
+                - kafka_bootstrap_servers
+                - kafka_topic
+                - kafka_group_id
+                - snowflake_connection_params
+                - staging_table_name
         """
         self.config = config
-        self.logger = None
-        self.setup_logging()
+        self.kafka_bootstrap_servers = config.get('kafka_bootstrap_servers')
+        self.kafka_topic = config.get('kafka_topic')
+        self.kafka_group_id = config.get('kafka_group_id')
+        self.snowflake_config = config.get('snowflake_connection_params', {})
+        self.staging_table = config.get('staging_table_name', 'raw_dsar_events')
+        self.consumer = None
+        self.snowflake_conn = None
+        self._processed_event_hashes = set()
         
-        # Kafka configuration
-        self.kafka_config = config.get('kafka', {})
-        self.kafka_topic = self.kafka_config.get('topic', 'dsar-events')
-        self.kafka_ack_topic = self.kafka_config.get('ack_topic', 'dsar-acknowledgements')
-        self.kafka_dlq_topic = self.kafka_config.get('dlq_topic', 'dsar-dead-letter-queue')
-        self.kafka_group_id = self.kafka_config.get('group_id', 'dsar-consumer-group')
-        self.batch_size = self.kafka_config.get('batch_size', 100)
-        self.max_retries = self.kafka_config.get('max_retries', 3)
-        
-        # Snowflake configuration
-        self.snowflake_config = config.get('snowflake', {})
-        self.raw_table = self.snowflake_config.get('raw_table', 'dsar_raw_events')
-        self.curated_table = self.snowflake_config.get('curated_table', 'dsar_curated_events')
-        
-        # Metrics tracking
-        self.metrics = {
-            'total_processed': 0,
-            'total_success': 0,
-            'total_failures': 0,
-            'processing_times': [],
-            'batch_id': self._generate_batch_id()
-        }
-        
-        # Schema for validation
-        self.dsar_schema = {
-            "type": "object",
-            "properties": {
-                "request_id": {"type": "string", "minLength": 1},
-                "request_type": {"type": "string", "enum": ["access", "deletion", "portability", "rectification"]},
-                "user_id": {"type": "string", "minLength": 1},
-                "email": {"type": "string", "format": "email"},
-                "platform": {"type": "string", "minLength": 1},
-                "game_id": {"type": "string"},
-                "timestamp": {"type": "string"},
-                "metadata": {"type": "object"}
-            },
-            "required": ["request_id", "request_type", "user_id", "email"]
-        }
-        
-        self.logger.info("DataHandler initialized successfully", extra={
-            'batch_id': self.metrics['batch_id'],
-            'kafka_topic': self.kafka_topic,
-            'raw_table': self.raw_table
-        })
-
-    def setup_logging(self) -> None:
+        logger.info(f"KafkaIngestion initialized for topic: {self.kafka_topic}")
+    
+    def _initialize_consumer(self):
+        """Initialize Kafka consumer lazily."""
+        if self.consumer is None:
+            try:
+                from kafka import KafkaConsumer
+                self.consumer = KafkaConsumer(
+                    self.kafka_topic,
+                    bootstrap_servers=self.kafka_bootstrap_servers,
+                    group_id=self.kafka_group_id,
+                    auto_offset_reset='earliest',
+                    enable_auto_commit=False,
+                    value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+                )
+                logger.info("Kafka consumer initialized successfully")
+            except Exception as e:
+                logger.error(f"Failed to initialize Kafka consumer: {str(e)}")
+                raise
+    
+    def _initialize_snowflake_connection(self):
+        """Initialize Snowflake connection lazily."""
+        if self.snowflake_conn is None:
+            try:
+                import snowflake.connector
+                self.snowflake_conn = snowflake.connector.connect(
+                    **self.snowflake_config
+                )
+                logger.info("Snowflake connection initialized successfully")
+            except Exception as e:
+                logger.error(f"Failed to initialize Snowflake connection: {str(e)}")
+                raise
+    
+    def consume_events(self) -> List[Dict]:
         """
-        Configure structured logging for monitoring and debugging.
-        """
-        log_config = self.config.get('logging', {})
-        log_level = log_config.get('level', 'INFO')
-        log_format = log_config.get('format', 
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s - %(extra)s')
-        
-        # Create custom logger
-        self.logger = logging.getLogger('DataHandler')
-        self.logger.setLevel(getattr(logging, log_level))
-        
-        # Remove existing handlers
-        self.logger.handlers = []
-        
-        # Console handler
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(getattr(logging, log_level))
-        
-        # Custom formatter for structured logging
-        formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-            datefmt='%Y-%m-%d %H:%M:%S'
-        )
-        console_handler.setFormatter(formatter)
-        self.logger.addHandler(console_handler)
-        
-        # File handler if specified
-        log_file = log_config.get('file')
-        if log_file:
-            file_handler = logging.FileHandler(log_file)
-            file_handler.setLevel(getattr(logging, log_level))
-            file_handler.setFormatter(formatter)
-            self.logger.addHandler(file_handler)
-
-    def _generate_batch_id(self) -> str:
-        """Generate unique batch ID for tracking."""
-        timestamp = datetime.now(timezone.utc).isoformat()
-        return f"batch_{hashlib.md5(timestamp.encode()).hexdigest()[:12]}"
-
-    def _get_kafka_consumer(self) -> Consumer:
-        """
-        Create and configure Kafka consumer with proper settings.
+        Consumes events from the Kafka topic.
         
         Returns:
-            Configured Kafka Consumer instance
+            List of raw event dictionaries.
         """
-        consumer_config = {
-            'bootstrap.servers': self.kafka_config.get('bootstrap_servers', 'localhost:9092'),
-            'group.id': self.kafka_group_id,
-            'auto.offset.reset': self.kafka_config.get('auto_offset_reset', 'earliest'),
-            'enable.auto.commit': False,  # Manual commit for better control
-            'max.poll.interval.ms': self.kafka_config.get('max_poll_interval_ms', 300000),
-            'session.timeout.ms': self.kafka_config.get('session_timeout_ms', 10000),
-            'api.version.request': True,
-            'security.protocol': self.kafka_config.get('security_protocol', 'PLAINTEXT')
-        }
+        self._initialize_consumer()
+        events = []
         
-        # Add SASL authentication if configured
-        if self.kafka_config.get('sasl_mechanism'):
-            consumer_config.update({
-                'sasl.mechanism': self.kafka_config.get('sasl_mechanism'),
-                'sasl.username': self.kafka_config.get('sasl_username'),
-                'sasl.password': self.kafka_config.get('sasl_password')
-            })
-        
-        return Consumer(consumer_config)
-
-    def _get_kafka_producer(self) -> Producer:
-        """
-        Create and configure Kafka producer.
-        
-        Returns:
-            Configured Kafka Producer instance
-        """
-        producer_config = {
-            'bootstrap.servers': self.kafka_config.get('bootstrap_servers', 'localhost:9092'),
-            'acks': 'all',
-            'retries': self.max_retries,
-            'compression.type': 'snappy',
-            'security.protocol': self.kafka_config.get('security_protocol', 'PLAINTEXT')
-        }
-        
-        # Add SASL authentication if configured
-        if self.kafka_config.get('sasl_mechanism'):
-            producer_config.update({
-                'sasl.mechanism': self.kafka_config.get('sasl_mechanism'),
-                'sasl.username': self.kafka_config.get('sasl_username'),
-                'sasl.password': self.kafka_config.get('sasl_password')
-            })
-        
-        return Producer(producer_config)
-
-    def _get_snowflake_connection(self):
-        """
-        Create Snowflake connection.
-        
-        Returns:
-            Snowflake connection object
-        """
-        return snowflake.connector.connect(
-            user=self.snowflake_config.get('user'),
-            password=self.snowflake_config.get('password'),
-            account=self.snowflake_config.get('account'),
-            warehouse=self.snowflake_config.get('warehouse'),
-            database=self.snowflake_config.get('database'),
-            schema=self.snowflake_config.get('schema'),
-            role=self.snowflake_config.get('role')
-        )
-
-    def _create_raw_table_if_not_exists(self, conn) -> None:
-        """
-        Create Snowflake raw table if it doesn't exist.
-        
-        Args:
-            conn: Snowflake connection object
-        """
-        create_table_sql = f"""
-        CREATE TABLE IF NOT EXISTS {self.raw_table} (
-            event_id VARCHAR(255) PRIMARY KEY,
-            raw_payload VARIANT,
-            kafka_topic VARCHAR(255),
-            kafka_partition INTEGER,
-            kafka_offset BIGINT,
-            batch_id VARCHAR(255),
-            ingestion_timestamp TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
-            checksum VARCHAR(64),
-            retry_count INTEGER DEFAULT 0
-        )
-        """
-        
-        cursor = conn.cursor()
         try:
-            cursor.execute(create_table_sql)
-            self.logger.info(f"Raw table {self.raw_table} ensured to exist")
-        except ProgrammingError as e:
-            self.logger.error(f"Error creating raw table: {str(e)}")
-            raise
-        finally:
-            cursor.close()
-
-    def _create_curated_table_if_not_exists(self, conn) -> None:
-        """
-        Create Snowflake curated table if it doesn't exist.
-        
-        Args:
-            conn: Snowflake connection object
-        """
-        create_table_sql = f"""
-        CREATE TABLE IF NOT EXISTS {self.curated_table} (
-            request_id VARCHAR(255) PRIMARY KEY,
-            request_type VARCHAR(50),
-            user_id VARCHAR(255),
-            email VARCHAR(255),
-            platform VARCHAR(100),
-            game_id VARCHAR(100),
-            request_timestamp TIMESTAMP_NTZ,
-            metadata VARIANT,
-            batch_id VARCHAR(255),
-            processing_timestamp TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
-            source_event_id VARCHAR(255)
-        )
-        """
-        
-        cursor = conn.cursor()
-        try:
-            cursor.execute(create_table_sql)
-            self.logger.info(f"Curated table {self.curated_table} ensured to exist")
-        except ProgrammingError as e:
-            self.logger.error(f"Error creating curated table: {str(e)}")
-            raise
-        finally:
-            cursor.close()
-
-    def _compute_checksum(self, payload: str) -> str:
-        """
-        Compute checksum for payload to ensure idempotency.
-        
-        Args:
-            payload: JSON payload string
+            # Poll for messages with timeout
+            msg_pack = self.consumer.poll(timeout_ms=5000, max_records=100)
             
-        Returns:
-            SHA256 checksum
-        """
-        return hashlib.sha256(payload.encode()).hexdigest()
-
-    def _is_duplicate(self, conn, checksum: str) -> bool:
-        """
-        Check if event already exists in Snowflake based on checksum.
-        
-        Args:
-            conn: Snowflake connection object
-            checksum: Payload checksum
+            for topic_partition, messages in msg_pack.items():
+                for message in messages:
+                    event = {
+                        'offset': message.offset,
+                        'partition': message.partition,
+                        'timestamp': message.timestamp,
+                        'key': message.key.decode('utf-8') if message.key else None,
+                        'value': message.value,
+                        'topic': message.topic
+                    }
+                    events.append(event)
             
-        Returns:
-            True if duplicate, False otherwise
+            logger.info(f"Consumed {len(events)} events from Kafka")
+            return events
+            
+        except Exception as e:
+            logger.error(f"Error consuming events from Kafka: {str(e)}")
+            raise
+    
+    def persist_events(self, events: List[Dict]):
         """
-        cursor = conn.cursor()
-        try:
-            query = f"SELECT COUNT(*) FROM {self.raw_table} WHERE checksum = %s"
-            cursor.execute(query, (checksum,))
-            count = cursor.fetchone()[0]
-            return count > 0
-        finally:
-            cursor.close()
-
-    def _send_to_dead_letter_queue(self, producer: Producer, message: Dict[str, Any], 
-                                   error: str) -> None:
-        """
-        Send failed message to dead letter queue.
+        Persists raw Kafka payloads into the Snowflake staging table.
         
         Args:
-            producer: Kafka producer
-            message: Original message
-            error: Error description
+            events: List of event dictionaries to be persisted.
         """
-        dlq_payload = {
-            'original_message': message,
-            'error': error,
-            'timestamp': datetime.now(timezone.utc).isoformat(),
-            'batch_id': self.metrics['batch_id']
-        }
+        if not events:
+            logger.info("No events to persist")
+            return
+        
+        self._initialize_snowflake_connection()
         
         try:
-            producer.produce(
-                self.kafka_dlq_topic,
-                key=message.get('request_id', 'unknown').encode('utf-8'),
-                value=json.dumps(dlq_payload).encode('utf-8')
+            cursor = self.snowflake_conn.cursor()
+            
+            # Create staging table if it doesn't exist
+            create_table_sql = f"""
+            CREATE TABLE IF NOT EXISTS {self.staging_table} (
+                event_id VARCHAR(255),
+                event_hash VARCHAR(64),
+                kafka_offset NUMBER,
+                kafka_partition NUMBER,
+                kafka_timestamp TIMESTAMP_NTZ,
+                kafka_key VARCHAR(255),
+                raw_payload VARIANT,
+                ingestion_timestamp TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+                processing_status VARCHAR(50) DEFAULT 'PENDING',
+                PRIMARY KEY (event_hash)
             )
-            producer.flush()
-            self.logger.warning(f"Sent message to DLQ: {message.get('request_id')}", extra={
-                'error': error,
-                'dlq_topic': self.kafka_dlq_topic
-            })
+            """
+            cursor.execute(create_table_sql)
+            
+            # Insert events
+            insert_sql = f"""
+            INSERT INTO {self.staging_table} 
+            (event_id, event_hash, kafka_offset, kafka_partition, kafka_timestamp, kafka_key, raw_payload)
+            VALUES (%s, %s, %s, %s, %s, %s, PARSE_JSON(%s))
+            """
+            
+            inserted_count = 0
+            duplicate_count = 0
+            
+            for event in events:
+                if not self.is_event_duplicate(event):
+                    event_data = (
+                        event['value'].get('event_id', event.get('key')),
+                        self._generate_event_hash(event),
+                        event['offset'],
+                        event['partition'],
+                        datetime.fromtimestamp(event['timestamp'] / 1000.0),
+                        event['key'],
+                        json.dumps(event['value'])
+                    )
+                    
+                    try:
+                        cursor.execute(insert_sql, event_data)
+                        inserted_count += 1
+                        self.log_event(event, 'success')
+                    except Exception as e:
+                        logger.warning(f"Failed to insert event: {str(e)}")
+                        self.log_event(event, 'failure')
+                else:
+                    duplicate_count += 1
+                    self.log_event(event, 'duplicate')
+            
+            self.snowflake_conn.commit()
+            cursor.close()
+            
+            logger.info(f"Persisted {inserted_count} events, skipped {duplicate_count} duplicates")
+            
         except Exception as e:
-            self.logger.error(f"Failed to send message to DLQ: {str(e)}")
+            logger.error(f"Error persisting events to Snowflake: {str(e)}")
+            if self.snowflake_conn:
+                self.snowflake_conn.rollback()
+            raise
+    
+    def is_event_duplicate(self, event: Dict) -> bool:
+        """
+        Checks if the event is a duplicate.
+        
+        Args:
+            event: Event dictionary to be checked.
+            
+        Returns:
+            Boolean indicating if the event is a duplicate.
+        """
+        event_hash = self._generate_event_hash(event)
+        
+        # Check in-memory cache first
+        if event_hash in self._processed_event_hashes:
+            return True
+        
+        # Check in Snowflake
+        try:
+            if self.snowflake_conn:
+                cursor = self.snowflake_conn.cursor()
+                check_sql = f"""
+                SELECT COUNT(*) FROM {self.staging_table}
+                WHERE event_hash = %s
+                """
+                cursor.execute(check_sql, (event_hash,))
+                result = cursor.fetchone()
+                cursor.close()
+                
+                if result and result[0] > 0:
+                    self._processed_event_hashes.add(event_hash)
+                    return True
+        except Exception as e:
+            logger.warning(f"Error checking for duplicate: {str(e)}")
+        
+        self._processed_event_hashes.add(event_hash)
+        return False
+    
+    def _generate_event_hash(self, event: Dict) -> str:
+        """
+        Generates a unique hash for an event based on key attributes.
+        
+        Args:
+            event: Event dictionary.
+            
+        Returns:
+            SHA256 hash string.
+        """
+        hash_string = f"{event['topic']}:{event['partition']}:{event['offset']}"
+        return hashlib.sha256(hash_string.encode()).hexdigest()
+    
+    def log_event(self, event: Dict, status: str):
+        """
+        Logs information about the event processing.
+        
+        Args:
+            event: Event dictionary.
+            status: Status string (e.g., success, failure, duplicate).
+        """
+        event_id = event['value'].get('event_id', 'unknown') if 'value' in event else 'unknown'
+        logger.info(
+            f"Event processing - ID: {event_id}, "
+            f"Offset: {event.get('offset')}, "
+            f"Partition: {event.get('partition')}, "
+            f"Status: {status}"
+        )
+    
+    def close(self):
+        """Close Kafka consumer and Snowflake connections."""
+        if self.consumer:
+            self.consumer.close()
+            logger.info("Kafka consumer closed")
+        
+        if self.snowflake_conn:
+            self.snowflake_conn.close()
+            logger.info("Snowflake connection closed")
 
-    def fetch_from_kafka(self) -> None:
+### FILE: output/json_parser.py
+import json
+import logging
+from typing import List, Dict, Optional, Any
+from datetime import datetime
+import re
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class JsonParser:
+    """
+    Reads, parses, and validates raw DSAR payloads from Snowflake staging table.
+    Transforms them into clean structured schema for curated table.
+    """
+    
+    def __init__(self, config: dict):
         """
-        Fetch DSAR events from Kafka topics with offset management,
-        retry handling, and failure recovery.
+        Initializes the JSON parser with configuration settings.
+        
+        Args:
+            config: Configuration dictionary containing:
+                - snowflake_connection_params
+                - staging_table_name
+                - curated_table_name
+                - validation_schema
         """
-        start_time = time.time()
-        consumer = None
-        conn = None
-        producer = None
+        self.config = config
+        self.snowflake_config = config.get('snowflake_connection_params', {})
+        self.staging_table = config.get('staging_table_name', 'raw_dsar_events')
+        self.curated_table = config.get('curated_table_name', 'curated_dsar_events')
+        self.validation_schema = config.get('validation_schema', self._default_schema())
+        self.snowflake_conn = None
+        
+        logger.info("JsonParser initialized")
+    
+    def _default_schema(self) -> Dict:
+        """
+        Returns default validation schema for DSAR events.
+        
+        Returns:
+            Dictionary defining required fields and their types.
+        """
+        return {
+            'required_fields': [
+                'event_id',
+                'event_type',
+                'timestamp',
+                'user_id',
+                'request_type'
+            ],
+            'optional_fields': [
+                'email',
+                'phone',
+                'metadata',
+                'status'
+            ],
+            'field_types': {
+                'event_id': str,
+                'event_type': str,
+                'timestamp': (str, int, float),
+                'user_id': str,
+                'request_type': str,
+                'email': str,
+                'phone': str,
+                'metadata': dict,
+                'status': str
+            }
+        }
+    
+    def _initialize_snowflake_connection(self):
+        """Initialize Snowflake connection lazily."""
+        if self.snowflake_conn is None:
+            try:
+                import snowflake.connector
+                self.snowflake_conn = snowflake.connector.connect(
+                    **self.snowflake_config
+                )
+                logger.info("Snowflake connection initialized successfully")
+            except Exception as e:
+                logger.error(f"Failed to initialize Snowflake connection: {str(e)}")
+                raise
+    
+    def fetch_raw_payloads(self) -> List[Dict]:
+        """
+        Fetches raw payloads from the Snowflake staging table.
+        
+        Returns:
+            List of raw event dictionaries.
+        """
+        self._initialize_snowflake_connection()
         
         try:
-            self.logger.info("Starting Kafka ingestion", extra={
-                'topic': self.kafka_topic,
-                'batch_id': self.metrics['batch_id']
-            })
+            cursor = self.snowflake_conn.cursor()
             
-            # Initialize Kafka consumer and producer
-            consumer = self._get_kafka_consumer()
-            producer = self._get_kafka_producer()
-            consumer.subscribe([self.kafka_topic])
+            fetch_sql = f"""
+            SELECT 
+                event_id,
+                event_hash,
+                kafka_offset,
+                kafka_partition,
+                kafka_timestamp,
+                raw_payload,
+                ingestion_timestamp
+            FROM {self.staging_table}
+            WHERE processing_status = 'PENDING'
+            ORDER BY ingestion_timestamp
+            LIMIT 1000
+            """
             
-            # Initialize Snowflake connection
-            conn = self._get_snowflake_connection()
-            self._create_raw_table_if_not_exists(conn)
+            cursor.execute(fetch_sql)
+            results = cursor.fetchall()
             
-            # Batch processing
-            batch = []
-            message_metadata = []
+            events = []
+            for row in results:
+                event = {
+                    'event_id': row[0],
+                    'event_hash': row[1],
+                    'kafka_offset': row[2],
+                    'kafka_partition': row[3],
+                    'kafka_timestamp': row[4],
+                    'raw_payload': json.loads(row[5]) if isinstance(row[5], str) else row[5],
+                    'ingestion_timestamp': row[6]
+                }
+                events.append(event)
             
-            while True:
-                msg = consumer.poll(timeout=self.kafka_config.get('poll_timeout', 1.0))
-                
-                if msg is None:
-                    if batch:
-                        self._process_batch(conn, batch, message_metadata, consumer)
-                        batch = []
-                        message_metadata = []
-                    break
-                
-                if msg.error():
-                    if msg.error().code() == KafkaError._PARTITION_EOF:
-                        self.logger.info(f"Reached end of partition {msg.partition()}")
-                        continue
-                    else:
-                        self.logger.error(f"Kafka error: {msg.error()}")
-                        raise KafkaException(msg.error())
-                
-                # Process message
-                try:
-                    payload = msg.value().decode('utf-8')
-                    batch.append(payload)
-                    message_metadata.append({
-                        'topic': msg.topic(),
-                        'partition': msg.partition(),
-                        'offset': msg.offset(),
-                        'key': msg.key().decode('utf-8') if msg.key() else None
-                    })
-                    
-                    # Process batch when it reaches batch_size
-                    if len(batch) >= self.batch_size:
-                        self._process_batch(conn, batch, message_metadata, consumer)
-                        batch = []
-                        message_metadata = []
-                        
-                except Exception as e:
-                    self.logger.error(f"Error processing message: {str(e)}", extra={
-                        'partition': msg.partition(),
-                        'offset': msg.offset()
-                    })
-                    # Send to DLQ
-                    try:
-                        self._send_to_dead_letter_queue(producer, {'raw': msg.value().decode('utf-8')}, str(e))
-                    except:
-                        pass
-                    self.metrics['total_failures'] += 1
-            
-            processing_time = time.time() - start_time
-            self.metrics['processing_times'].append(processing_time)
-            
-            self.logger.info("Kafka ingestion completed successfully", extra={
-                'processing_time': processing_time,
-                'total_processed': self.metrics['total_processed'],
-                'batch_id': self.metrics['batch_id']
-            })
+            cursor.close()
+            logger.info(f"Fetched {len(events)} raw payloads from staging table")
+            return events
             
         except Exception as e:
-            self.logger.error(f"Fatal error in Kafka ingestion: {str(e)}", extra={
-                'traceback': traceback.format_exc()
-            })
+            logger.error(f"Error fetching raw payloads: {str(e)}")
             raise
-        finally:
-            if consumer:
-                consumer.close()
-            if conn:
-                conn.
+    
+    def validate_event(self, event: Dict) -> bool:
+        """
+        Validates the raw event payload against the expected schema.
+        
+        Args:
+            event: Raw event dictionary.
+            
+        Returns:
+            Boolean indicating if the event is valid.
+        """
+        try:
+            raw_payload = event.get('raw_payload', {})
+            
+            # Check required fields
+            for field in self.validation_schema['required_fields']:
+                if field not in raw_payload:
+                    logger.warning(f"Missing required field: {field} in event {event.get('event_id')}")
+                    return False
+                
+                if raw_payload[field] is None or raw_payload[field] == '':
+                    logger.warning(f"Empty required field: {field} in event {event.get('event_id')}")
+                    return False
+            
+            # Validate field types
+            for field, expected_type in self.validation_schema['field_types'].items():
+                if field in raw_payload and raw_payload[field] is not None:
+                    if not isinstance(raw_payload[field], expected_type):
+                        logger.warning(
+                            f"Invalid type for field {field} in event {event.get('event_id')}: "
+                            f"expected {expected_type}, got {type(raw_payload[field])}"
+                        )
+                        return False
+            
+            # Validate email format if present
+            if 'email' in raw_payload and raw_payload['email']:
+                if not self._validate_email(raw_payload['email']):
+                    logger.warning(f"Invalid email format in event {event.get('event_id')}")
+                    return False
+            
+            # Validate timestamp format
+            if not self._validate_timestamp(raw_payload.get('timestamp')):
+                logger.warning(f"Invalid timestamp format in event {event.get('event_id')}")
+                return False
+            
+            logger.debug(f"Event {event.get('event_id')} validated successfully")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error validating event {event.get('event_id')}: {str(e)}")
+            return False
+    
+    def _validate_email(self, email: str) -> bool:
+        """Validates email format."""
+        email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        return re.match(email_pattern, email) is not None
+    
+    def _validate_timestamp(self, timestamp: Any) -> bool:
+        """Validates timestamp format."""
+        if isinstance(

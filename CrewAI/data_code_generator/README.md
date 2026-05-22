@@ -52,3 +52,16 @@ For support, questions, or feedback regarding the DataCodeGenerator Crew or crew
 - [Chat with our docs](https://chatg.pt/DWjSBZn)
 
 Let's create wonders together with the power and simplicity of crewAI.
+
+
+## Output
+output/
+├── data_handler_design.md      ← saved by design_task callback
+├── data_handler.py             ← saved by code_task callback (orchestrator)
+├── kafka_ingestion.py          ← saved by code_task callback (### FILE: block)
+├── json_parser.py              ← saved by code_task callback (### FILE: block)
+├── kafka_ack.py                ← saved by code_task callback (### FILE: block)
+└── tests/
+    ├── test_kafka_ingestion.py ← saved by test_task callback
+    ├── test_json_parser.py
+    └── test_kafka_ack.py

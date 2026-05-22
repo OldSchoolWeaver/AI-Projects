@@ -1,105 +1,152 @@
 ```markdown
-# Detailed Design for Apache Airflow DAG in Python: data_handler.py
+# Detailed Technical Design for DSAR Processing System
 
-## Overview
+This document outlines the detailed technical design of a system designed to process DSAR events using Apache Airflow, Kafka, and Snowflake. The system is broken down into decoupled Python modules, each focusing on distinct aspects of the data processing workflow. The modules include `kafka_ingestion.py`, `json_parser.py`, `kafka_ack.py`, and an orchestrator module, `data_handler.py`.
 
-The `data_handler.py` module is designed to integrate with an Airflow DAG to perform the following tasks:
-1. Kafka Ingestion: Fetch and persist DSAR events from Kafka to a Snowflake staging table.
-2. JSON Parser and Validation: Transform raw DSAR payloads into a clean schema for a curated Snowflake table.
-3. Kafka Acknowledgement and Monitoring: Publish processing acknowledgements back to Kafka and maintain monitoring metrics.
+## Module: kafka_ingestion.py
+
+This module is responsible for ingesting DSAR events from Kafka topics and persisting raw payloads into a Snowflake raw/staging table.
+
+### Classes and Methods
+
+#### Class: KafkaIngestion
+
+- **Method: `__init__(self, config: dict)`**
+  - Initializes the Kafka consumer with configuration settings.
+  - Parameters:
+    - `config`: Configuration dictionary for Kafka settings.
+
+- **Method: `consume_events(self) -> List[Dict]`**
+  - Consumes events from the Kafka topic.
+  - Returns a list of raw event dictionaries.
+
+- **Method: `persist_events(self, events: List[Dict])`**
+  - Persists raw Kafka payloads into the Snowflake staging table.
+  - Parameters:
+    - `events`: List of event dictionaries to be persisted.
+
+- **Method: `is_event_duplicate(self, event: Dict) -> bool`**
+  - Checks if the event is a duplicate.
+  - Parameters:
+    - `event`: Event dictionary to be checked.
+  - Returns a boolean indicating if the event is a duplicate.
+
+- **Method: `log_event(self, event: Dict, status: str)`**
+  - Logs information about the event processing.
+  - Parameters:
+    - `event`: Event dictionary.
+    - `status`: Status string (e.g., success, failure).
+
+### Dependencies
+
+- Snowflake database for persisting data.
+- Kafka for event stream consumption.
+
+## Module: json_parser.py
+
+This module reads, parses, and validates raw DSAR payloads from the Snowflake staging table. It transforms them into a clean structured schema suitable for a curated Snowflake table.
+
+### Classes and Methods
+
+#### Class: JsonParser
+
+- **Method: `__init__(self, config: dict)`**
+  - Initializes the JSON parser with configuration settings.
+  - Parameters:
+    - `config`: Configuration dictionary.
+
+- **Method: `fetch_raw_payloads(self) -> List[Dict]`**
+  - Fetches raw payloads from the Snowflake staging table.
+  - Returns a list of raw event dictionaries.
+
+- **Method: `validate_event(self, event: Dict) -> bool`**
+  - Validates the raw event payload against the expected schema.
+  - Parameters:
+    - `event`: Raw event dictionary.
+  - Returns a boolean indicating if the event is valid.
+
+- **Method: `transform_event(self, event: Dict) -> Dict`**
+  - Transforms the raw event into a structured schema.
+  - Parameters:
+    - `event`: Raw event dictionary.
+  - Returns the transformed event dictionary.
+
+- **Method: `persist_clean_events(self, events: List[Dict])`**
+  - Persists validated and transformed events into the curated Snowflake table.
+  - Parameters:
+    - `events`: List of transformed event dictionaries.
+
+### Dependencies
+
+- Snowflake for fetching and storing data.
+- Depends on `kafka_ingestion.py` for initial data population.
+
+## Module: kafka_ack.py
+
+This module handles the acknowledgement of processed DSAR events by sending them back to Kafka. It also handles monitoring and logging of the processing workflow.
+
+### Classes and Methods
+
+#### Class: KafkaAcknowledgement
+
+- **Method: `__init__(self, config: dict)`**
+  - Initializes the Kafka producer with configuration settings.
+  - Parameters:
+    - `config`: Configuration dictionary for Kafka settings.
+
+- **Method: `acknowledge_events(self, events: List[Dict], status: str)`**
+  - Sends acknowledgment events back to Kafka.
+  - Parameters:
+    - `events`: List of processed event dictionaries.
+    - `status`: Status of the processing (e.g., success, failure).
+
+- **Method: `log_metrics(self, metrics: Dict)`**
+  - Logs processing metrics for monitoring.
+  - Parameters:
+    - `metrics`: Dictionary of metrics to be logged.
+
+- **Method: `generate_alerts(self, message: str, severity: str)`**
+  - Generates alerts based on certain conditions.
+  - Parameters:
+    - `message`: Alert message string.
+    - `severity`: Severity level of the alert.
+
+### Dependencies
+
+- Kafka for sending acknowledgments.
+- Monitoring systems for metrics and alerts.
 
 ## Module: data_handler.py
 
+The `data_handler.py` module orchestrates the workflow by coordinating interactions between the `kafka_ingestion`, `json_parser`, and `kafka_ack` modules.
+
 ### Class: DataHandler
 
-The main class responsible for handling the Airflow DAG's data workflow, including Kafka ingestion, JSON parsing/validation, and acknowledgement/monitoring.
+- **Method: `__init__(self, config: dict)`**
+  - Initializes all modules with configuration settings.
+  - Parameters:
+    - `config`: Configuration dictionary.
 
-#### Methods and Responsibilities
+- **Method: `run_workflow(self)`**
+  - Orchestrates the end-to-end DSAR event processing workflow.
 
-##### `__init__(self, config: dict) -> None`
-Initializes the DataHandler with configuration settings for Kafka, Snowflake, and logging.
+### Workflow Steps
 
-- Parameters:
-  - `config`: A dictionary containing configuration details such as Kafka topic names, Snowflake table names, and connection settings.
+1. **Ingest Events:**
+   - Calls `KafkaIngestion.consume_events` to fetch events from Kafka and persists them using `persist_events`.
 
-##### `fetch_from_kafka(self) -> None`
-Fetches DSAR events from Kafka topics, manages offsets, retries, and persists payloads to the Snowflake staging table. Ensures the process is idempotent.
+2. **Parse and Validate:**
+   - Retrieves raw events using `JsonParser.fetch_raw_payloads`.
+   - Validates and transforms events with `validate_event` and `transform_event`.
+   - Saves the validated data with `persist_clean_events`.
 
-- Responsibilities:
-  - Kafka consumer configuration and offsets management.
-  - Batch processing of events.
-  - Structured logging at each stage.
-  - Error handling and dead-letter queue integration.
-  - Persisting unique events to Snowflake.
+3. **Acknowledge and Monitor:**
+   - Uses `KafkaAcknowledgement.acknowledge_events` to send acknowledgment back to Kafka.
+   - Calls `log_metrics` and `generate_alerts` for monitoring and alerting.
 
-##### `persist_to_snowflake(self, payloads: list) -> None`
-Persists fetched and validated Kafka payloads into the Snowflake raw/staging table.
+### Dependencies
 
-- Parameters:
-  - `payloads`: List of raw events fetched from Kafka.
+- All other modules (`kafka_ingestion.py`, `json_parser.py`, `kafka_ack.py`) are imported and orchestrated from this module.
 
-##### `parse_and_validate_json(self) -> None`
-Reads raw DSAR payloads from Snowflake, performs JSON parsing and validation, and transforms data to the curated schema.
-
-- Responsibilities:
-  - Extract raw data from Snowflake staging table.
-  - Validate fields such as `request_id`, `request_type`, `user_id`, `email`, `platform`, and `game_id`.
-  - Normalize data formats and handle malformed payloads.
-  - Support schema evolution.
-  - Save valid transformations into the curated Snowflake table.
-
-##### `publish_acknowledgements(self) -> None`
-Publishes acknowledgement events back to Kafka post-processing, including statuses and metrics updates.
-
-- Responsibilities:
-  - Construct acknowledgement payloads containing `request_id`, `processing status`, `batch_id`, timestamps, and `file_location`.
-  - Publish to Kafka.
-  - Structured logging for success/failure tracking.
-  - Collection and export of processing time metrics.
-
-##### `setup_logging(self) -> None`
-Configures structured logging for monitoring and debugging purposes throughout the DAG's execution.
-
-- Responsibilities:
-  - Configure log formats and levels.
-  - Integration with monitoring dashboards.
-
-##### `manage_metrics(self) -> None`
-Setup and update metrics related to processing, alerting, and monitoring capabilities.
-
-- Responsibilities:
-  - Maintain success/failure counts.
-  - Capture and report processing times.
-  - Integrate with alerting systems for anomaly detection.
-
-### Usage Example
-
-The `DataHandler` class is designed to be used within an Apache Airflow DAG task. Each method aligns with specific tasks in the DAG pipeline for managing data end-to-end.
-
-```python
-from data_handler import DataHandler
-
-config = {
-    'kafka': {...},
-    'snowflake': {...},
-    'logging': {...}
-}
-
-data_handler = DataHandler(config)
-
-def kafka_ingestion_task():
-    data_handler.fetch_from_kafka()
-    data_handler.persist_to_snowflake()
-
-def json_parser_task():
-    data_handler.parse_and_validate_json()
-
-def kafka_ack_task():
-    data_handler.publish_acknowledgements()
-    data_handler.manage_metrics()
-
-# Configure Airflow tasks to run these functions within the DAG context.
-```
-
-This design ensures a cohesive structure for managing DSAR event ingestion, validation, and monitoring within a production-grade Airflow setup.
+This design ensures a robust, scalable, and decoupled architecture for processing DSAR events, with clear module boundaries and well-defined interfaces.
 ```

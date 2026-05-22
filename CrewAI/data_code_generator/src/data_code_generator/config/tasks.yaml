@@ -1,22 +1,40 @@
 design_task:
   description: >
-    Take the high level requirements described here and prepare a detailed design for the engineer;
-    everything should be in 1 python module, but outline the classes and methods in the module.
-    Here are the requirements: {requirements}
-    IMPORTANT: Only output the design in markdown format, laying out in detail the classes and functions in the module, describing the functionality.
+    Using the requirements provided, produce a detailed technical design in markdown format.
+    The system must be split into these decoupled modules: {modules}
+    Plus a main orchestrator {module_name} with class {class_name} that imports them all.
+    For each module, specify all classes, methods, function signatures, and
+    inter-module dependencies. Describe how modules interact with each other.
+    IMPORTANT: Output only markdown. No code, no preamble.
   expected_output: >
-    A detailed design for the engineer, identifying the classes and functions in the module.
+    A detailed markdown design document with a dedicated section per module, listing
+    all classes, methods, function signatures, and how each module interacts with others.
   agent: engineering_lead
   output_file: output/{module_name}_design.md
 
 code_task:
   description: >
-    Write a python module that implements the design described by the engineering lead, in order to achieve the requirements.
-    Here are the requirements: {requirements}
+    Implement the design into separate Python files as specified: {modules}
+    Also create the orchestrator {module_name} with class {class_name} that imports them all.
+    Each file must be independently importable and testable with no circular dependencies.
+    IMPORTANT: Output each file as a clearly labelled block using EXACTLY this format:
+ 
+    ### FILE: output/kafka_ingestion.py
+    <raw python code>
+ 
+    ### FILE: output/json_parser.py
+    <raw python code>
+ 
+    ### FILE: output/kafka_ack.py
+    <raw python code>
+ 
+    ### FILE: output/{module_name}
+    <raw python code>
+ 
+    No extra commentary, no backticks, no markdown outside the FILE headers.
   expected_output: >
-    A python module that implements the design and achieves the requirements.
-    IMPORTANT: Output ONLY the raw Python code without any markdown formatting, code block delimiters, or backticks.
-    The output should be valid Python code that can be directly saved to a file and executed.
+    One clearly labelled ### FILE: block per module, each containing complete,
+    raw, executable Python code with no markdown formatting.
   agent: data_engineer
   context:
     - design_task
@@ -24,12 +42,24 @@ code_task:
 
 test_task:
   description: >
-    Write unit tests for the given backend module {module_name} and create a test_{module_name} in the same directory as the backend module.
+    Review all modules produced in the code task and write separate pytest test files
+    for each module in {modules}. Mock all external dependencies (Kafka, Snowflake, etc).
+    IMPORTANT: Output each test file as a clearly labelled block using EXACTLY this format:
+ 
+    ### FILE: output/tests/test_kafka_ingestion.py
+    <raw python code>
+ 
+    ### FILE: output/tests/test_json_parser.py
+    <raw python code>
+ 
+    ### FILE: output/tests/test_kafka_ack.py
+    <raw python code>
+ 
+    No extra commentary, no backticks, no markdown outside the FILE headers.
   expected_output: >
-    A test_{module_name} module that tests the given backend module.
-    IMPORTANT: Output ONLY the raw Python code without any markdown formatting, code block delimiters, or backticks.
-    The output should be valid Python code that can be directly saved to a file and executed.
+    One clearly labelled ### FILE: block per test module, each containing complete,
+    raw, executable pytest code with no markdown formatting.
   agent: test_engineer
   context:
     - code_task
-  output_file: output/test_{module_name}
+  output_file: output/tests/test_{module_name}
